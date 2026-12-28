@@ -7,11 +7,13 @@ Run from the project root:
 import tempfile
 import threading
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tutorlink import BookingService, ConflictError, InvalidSlotError, NotFoundError
 
+# Fixed ids used across tests. Tutor and room ids are not checked against
+# reference tables yet (see README, Known limitations), so any positive int works.
 TUTOR_A, TUTOR_B = 1, 2
 STUDENT_1, STUDENT_2 = 101, 102
 ROOM_1, ROOM_2 = 11, 12
@@ -19,6 +21,8 @@ MONDAY_10AM = datetime(2027, 1, 4, 10, 0)
 
 
 class BookingTestCase(unittest.TestCase):
+    # Base class: each test gets its own temporary database file, so tests do not
+    # share state and the order they run in does not matter.
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -61,12 +65,16 @@ class TC003_RoomDoubleBooking(BookingTestCase):
 class TC004_ConcurrentBooking(BookingTestCase):
     """TC-004 (FR-003, reliability): simultaneous requests for one slot yield exactly one booking."""
 
+    # Repeat the race 20 times. A single pass could succeed by chance, so the
+    # test runs many rounds and each round uses a different slot.
     ROUNDS = 20
 
     def test_simultaneous_requests_for_one_slot_book_exactly_once(self):
         for round_no in range(self.ROUNDS):
             # Each round uses its own slot, so earlier rounds do not interfere.
             start = datetime(2027, 1, 4 + round_no // 10, 8 + round_no % 10, 0)
+            # The barrier releases both threads together, so they race for the
+            # same slot instead of running one after the other.
             barrier = threading.Barrier(2)
             outcomes = []
             lock = threading.Lock()
@@ -90,6 +98,8 @@ class TC004_ConcurrentBooking(BookingTestCase):
             for t in threads:
                 t.join()
 
+            # Exactly one "booked" and one "conflict" per round. Anything else
+            # (two bookings, or an unexpected exception) fails the test.
             with self.subTest(round=round_no):
                 self.assertEqual(sorted(outcomes), ["booked", "conflict"])
 
@@ -99,6 +109,8 @@ class TC005_CancellationFreesSlot(BookingTestCase):
 
     def test_rebooking_succeeds_after_cancellation(self):
         session_id = self.service.book(TUTOR_A, STUDENT_1, ROOM_1, MONDAY_10AM)
+        # Cancelling frees the slot, so the same tutor, room and start can be
+        # booked again by a different student.
         self.service.cancel(session_id, STUDENT_1)
         self.assertEqual(self.service.get(session_id).status, "cancelled")
         new_id = self.service.book(TUTOR_A, STUDENT_2, ROOM_1, MONDAY_10AM)
@@ -115,13 +127,12 @@ class TC006_InputValidation(BookingTestCase):
         self.assertEqual(self.service.count_active(), 0)
 
     def test_timezone_aware_start_is_rejected(self):
-        from datetime import timezone
-
         with self.assertRaises(InvalidSlotError):
             self.service.book(TUTOR_A, STUDENT_1, ROOM_1, MONDAY_10AM.replace(tzinfo=timezone.utc))
         self.assertEqual(self.service.count_active(), 0)
 
     def test_non_positive_or_boolean_ids_are_rejected(self):
+        # Covers zero, negative, bool (a subclass of int), string and None ids.
         for bad in (0, -1, True, "1", None):
             with self.subTest(value=bad):
                 with self.assertRaises(InvalidSlotError):
