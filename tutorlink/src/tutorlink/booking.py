@@ -2,25 +2,28 @@
 
 A session is a one-hour slot that starts on a whole hour. Because every slot
 has the same length and is aligned to the hour, two sessions overlap exactly
-when they share a start time. The conflict rule is therefore enforced in two
-layers:
+when they share a start time. The conflict rule is enforced in two layers:
 
-1. An application check inside a write transaction (BEGIN IMMEDIATE), which
-   serializes competing bookings and returns a clear error.
+1. An application check inside a write transaction (BEGIN IMMEDIATE). It
+   serializes competing bookings and returns a clear ConflictError.
 2. Partial unique indexes on (tutor, start) and (room, start) for active
-   bookings, which reject any write that would slip past the first layer.
+   bookings. They reject any write that slips past the first layer.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+# Values stored in sessions.status. Only ACTIVE rows are checked for clashes
+# and covered by the unique indexes. CANCELLED rows are kept as history.
 ACTIVE = "booked"
 CANCELLED = "cancelled"
 
+# Created on first open. IF NOT EXISTS makes it safe to run on every startup.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,19 +45,21 @@ class BookingError(Exception):
 
 
 class InvalidSlotError(BookingError):
-    """Raised when input fails validation. Nothing is written."""
+    """Input failed validation. Nothing is written."""
 
 
 class ConflictError(BookingError):
-    """Raised when the tutor or the room already has an active booking at that time."""
+    """The tutor or the room already has an active booking at that start time."""
 
 
 class NotFoundError(BookingError):
-    """Raised when a session does not exist or the caller may not change it."""
+    """The session does not exist, or the caller may not change it."""
 
 
 @dataclass(frozen=True)
 class Session:
+    """One row of the sessions table. Fields are in SELECT order."""
+
     id: int
     tutor_id: int
     student_id: int
@@ -64,33 +69,38 @@ class Session:
 
 
 def _validate_id(name: str, value: object) -> int:
-    # bool is a subclass of int, so reject it explicitly.
+    # bool is a subclass of int, so True would pass the int check.
+    # Refuse it explicitly so that True is never stored as id 1.
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise InvalidSlotError(f"{name} must be a positive integer")
     return value
 
 
 def _validate_start(start: object) -> str:
+    # Only naive local datetimes are accepted. Aware datetimes are refused, not
+    # converted, because conversion would silently change which slot is booked.
     if not isinstance(start, datetime) or start.tzinfo is not None:
         raise InvalidSlotError("start must be a naive local datetime")
+    # The equal-start overlap rule depends on every slot starting on the hour.
+    # If half-hour sessions are ever allowed, book() must compare time ranges.
     if start.minute or start.second or start.microsecond:
         raise InvalidSlotError("sessions must start on a whole hour")
+    # Fixed-width text, so equal slots compare equal in SQL.
     return start.strftime("%Y-%m-%dT%H:%M")
 
 
 class BookingService:
-    """Creates, cancels, and reads sessions backed by a SQLite file."""
+    """Creates, cancels and reads sessions stored in a SQLite file."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             conn.executescript(SCHEMA)
-        finally:
-            conn.close()
 
     def _connect(self) -> sqlite3.Connection:
-        # isolation_level=None gives manual control of transactions.
+        # isolation_level=None disables the module's implicit transactions, so
+        # only the explicit BEGIN/COMMIT in book() define transaction boundaries.
+        # timeout=10 lets a writer wait up to 10 s for the lock instead of failing.
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
@@ -98,74 +108,71 @@ class BookingService:
     def book(self, tutor_id: int, student_id: int, room_id: int, start: datetime) -> int:
         """Book a one-hour session and return its id.
 
-        Raises InvalidSlotError for bad input and ConflictError when the tutor
+        Raises InvalidSlotError for bad input, and ConflictError when the tutor
         or the room is already booked at that start time.
         """
+        # Validate before connecting, so bad input never touches the database.
         tutor_id = _validate_id("tutor_id", tutor_id)
         student_id = _validate_id("student_id", student_id)
         room_id = _validate_id("room_id", room_id)
         key = _validate_start(start)
 
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            clash = conn.execute(
-                "SELECT 1 FROM sessions WHERE status = ? AND start_time = ? "
-                "AND (tutor_id = ? OR room_id = ?) LIMIT 1",
-                (ACTIVE, key, tutor_id, room_id),
-            ).fetchone()
-            if clash:
-                conn.execute("ROLLBACK")
-                raise ConflictError(f"tutor or room is already booked at {key}")
-            cur = conn.execute(
-                "INSERT INTO sessions (tutor_id, student_id, room_id, start_time, status) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (tutor_id, student_id, room_id, key, ACTIVE),
-            )
-            conn.execute("COMMIT")
-            return int(cur.lastrowid)
-        except sqlite3.IntegrityError as exc:
-            # Backstop: the partial unique indexes caught a write the check missed.
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise ConflictError(f"tutor or room is already booked at {key}") from exc
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+        with closing(self._connect()) as conn:
+            try:
+                # BEGIN IMMEDIATE takes the write lock before the check. A competing
+                # booking waits here, so it cannot pass the check on the same stale state.
+                conn.execute("BEGIN IMMEDIATE")
+                clash = conn.execute(
+                    "SELECT 1 FROM sessions WHERE status = ? AND start_time = ? "
+                    "AND (tutor_id = ? OR room_id = ?) LIMIT 1",
+                    (ACTIVE, key, tutor_id, room_id),
+                ).fetchone()
+                if clash:
+                    raise ConflictError(f"tutor or room is already booked at {key}")
+                cur = conn.execute(
+                    "INSERT INTO sessions (tutor_id, student_id, room_id, start_time, status) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (tutor_id, student_id, room_id, key, ACTIVE),
+                )
+                conn.execute("COMMIT")
+                return int(cur.lastrowid)
+            except BaseException as exc:
+                # Any failure leaves no open transaction. A unique-index violation is
+                # the backstop for a clash the check missed, so report it as a ConflictError.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if isinstance(exc, sqlite3.IntegrityError):
+                    raise ConflictError(f"tutor or room is already booked at {key}") from exc
+                raise
 
     def cancel(self, session_id: int, student_id: int) -> None:
-        """Cancel an active session owned by student_id, freeing its slot."""
-        conn = self._connect()
-        try:
+        """Cancel an active session owned by student_id, freeing its slot.
+
+        Raises NotFoundError if the session is missing, belongs to another
+        student, or is already cancelled. All three give the same error.
+        No role check exists yet (FR-001), so the owner check is the only guard.
+        """
+        with closing(self._connect()) as conn:
             cur = conn.execute(
                 "UPDATE sessions SET status = ? WHERE id = ? AND student_id = ? AND status = ?",
                 (CANCELLED, session_id, student_id, ACTIVE),
             )
             if cur.rowcount != 1:
                 raise NotFoundError("no active session with that id for this student")
-        finally:
-            conn.close()
 
     def get(self, session_id: int) -> Session | None:
-        conn = self._connect()
-        try:
+        """Return the session with this id, or None if it does not exist."""
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT id, tutor_id, student_id, room_id, start_time, status "
                 "FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
-        finally:
-            conn.close()
         return Session(*row) if row else None
 
     def count_active(self) -> int:
-        conn = self._connect()
-        try:
-            return int(
-                conn.execute("SELECT COUNT(*) FROM sessions WHERE status = ?", (ACTIVE,)).fetchone()[0]
-            )
-        finally:
-            conn.close()
+        """Return how many sessions currently have status 'booked'."""
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM sessions WHERE status = ?", (ACTIVE,)
+            ).fetchone()[0]
