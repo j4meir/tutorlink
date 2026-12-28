@@ -58,6 +58,14 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 Test cases are documented in `tests/test-cases.md`, the plan in `tests/test-plan.md`, and the latest results in `tests/test-results.md`. Defects are logged in `tests/defect-log.md`.
 
+Security tests for the risks in `docs/phase-3/security-assessment.md` run separately:
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests/security -v
+```
+
+Tests marked as expected failures confirm known gaps. When a mitigation lands, its test reports an unexpected success, and the decorator must be removed.
+
 ## Project layout
 
 ```
